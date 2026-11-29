@@ -23,20 +23,28 @@ const SORTS = {
   'A → Z': { by: 'title', order: 'asc', cmp: (a, b) => (a.title_english || a.title).localeCompare(b.title_english || b.title) },
   'Oldest added': { by: 'date_added', order: 'asc', cmp: (a, b) => added(a) - added(b) },
 };
-const YEAR_SORTS = { 'Newest first': 'desc', 'Oldest first': 'asc' };
+// "Top rated" as a switch next to Sort: newest release years first, the best
+// rated first inside each year. Only offered where Sort already means "newest"
+// (an unset Sort is Newest added); it becomes the old Top rated + Newest first.
+const NEWEST_SORTS = ['', 'Newest added', 'Newest release'];
+const YEAR_SORTS = { 'Newest first': 'desc' };
 const thisYear = new Date().getFullYear() + 1;
 const YEARS = Array.from({ length: thisYear - 1919 }, (_, i) => String(thisYear - i));
 // Discover shows one select per extra with options; the sort/language/year
 // selects need a Discover build that renders them (the genre one is standard).
+// An extra with a single option is a switch there (checked = that option), and
+// `enabledWhen` ({ extra: [values] }, '' = not set) says when it can be used:
+// other clients ignore both.
 const manifest = {
   id: 'local.yts.catalog', version: '2.1.0', name: 'YTS', description: 'YTS movie catalog and torrent streams',
   resources: ['catalog', 'stream'], types: ['movie'], idPrefixes: ['tt'],
   catalogs: [{ type: 'movie', id: 'yts', name: 'YTS', extra: [
     { name: 'genre', options: GENRES, isRequired: false },
     { name: 'sort', options: Object.keys(SORTS), isRequired: false },
-    { name: 'sort_by_year', options: Object.keys(YEAR_SORTS), isRequired: false },
+    { name: 'top_rated', options: ['Top rated'], isRequired: false, enabledWhen: { sort: NEWEST_SORTS } },
     { name: 'language', options: Object.keys(LANGS), isRequired: false },
     { name: 'year', options: YEARS, isRequired: false },
+    { name: 'exclude_documentaries', options: ['Exclude documentaries'], isRequired: false },
     { name: 'search', isRequired: false }, { name: 'skip', isRequired: false }] }],
 };
 
@@ -62,13 +70,14 @@ const PAGE = 50, WINDOW = 40;
 const cache = new Map();           // query key -> { at, list, seen, page, done }
 const fresh = c => c && Date.now() - c.at < 15 * 60 * 1000;
 const titled = m => m.imdb_code && (m.title_english || m.title) && m.year > 1850;
+const isDoc = m => (m.genres || []).includes('Documentary');
 const flush = c => { c.cur.sort(c.cmp); c.list.push(...c.cur); c.cur = []; };
 // Every list that is not one specific year: scan the API's pages in order, keep
 // what matches (language) and remember the progress per query, so `skip` indexes
 // straight into one stable list. With yearDir the API is asked for year order and
 // each year, once complete, is re-sorted by the chosen sort.
 async function scan(ex, sp, yearDir, codes, skip) {
-  const key = ['scan', ex.sort, yearDir, ex.genre, ex.language, ex.search].join('|');
+  const key = ['scan', ex.sort, yearDir, ex.genre, ex.language, ex.noDoc, ex.search].join('|');
   let c = cache.get(key);
   if (!fresh(c)) { c = { at: Date.now(), list: [], seen: new Set(), page: 1, done: false, cur: [], curYear: null, cmp: sp.cmp }; cache.set(key, c); }
   if (cache.size > 60) cache.delete(cache.keys().next().value);
@@ -79,7 +88,7 @@ async function scan(ex, sp, yearDir, codes, skip) {
     for (const movies of pages) {
       if (!movies || !movies.length) { c.done = true; break; }
       for (const m of movies) {
-        if (!titled(m) || c.seen.has(m.imdb_code) || (codes && !codes.includes(m.language))) continue;
+        if (!titled(m) || c.seen.has(m.imdb_code) || (codes && !codes.includes(m.language)) || (ex.noDoc && isDoc(m))) continue;
         c.seen.add(m.imdb_code);
         if (yearDir) { if (m.year !== c.curYear) { flush(c); c.curYear = m.year; } c.cur.push(m); } else c.list.push(m);
       }
@@ -92,7 +101,7 @@ async function scan(ex, sp, yearDir, codes, skip) {
 // One specific year (optionally with a language): the API lists years in order,
 // so find where that year starts, read it to its end and sort it here.
 async function byYear(ex, sp, codes, skip) {
-  const key = ['year', ex.sort, ex.genre, ex.year, ex.language, ex.search].join('|');
+  const key = ['year', ex.sort, ex.genre, ex.year, ex.language, ex.noDoc, ex.search].join('|');
   let c = cache.get(key);
   if (!fresh(c)) {
     c = { at: Date.now(), list: [], seen: new Set() };
@@ -121,7 +130,7 @@ async function byYear(ex, sp, codes, skip) {
       for (const movies of pages) {
         if (!movies.length) { end = true; break; }
         for (const m of movies) {
-          if (m.year !== y || !titled(m) || c.seen.has(m.imdb_code) || (codes && !codes.includes(m.language))) continue;
+          if (m.year !== y || !titled(m) || c.seen.has(m.imdb_code) || (codes && !codes.includes(m.language)) || (ex.noDoc && isDoc(m))) continue;
           c.seen.add(m.imdb_code); c.list.push(m);
         }
         if (movies[movies.length - 1].year < y) { end = true; break; }
@@ -180,14 +189,24 @@ function fromIndex(ex, sp, codes, skip, hasSort) {
   const tokens = q.split(/\s+/).filter(Boolean);
   const years = ex.year && /^\d{4}$/.test(ex.year) ? +ex.year : null;
   const found = index.list.filter(m => tokens.every(t => m._n.includes(t)) && (!codes || codes.includes(m.language))
-    && (!ex.genre || (m.genres || []).includes(ex.genre)) && (!years || m.year === years));
+    && (!ex.genre || (m.genres || []).includes(ex.genre)) && (!years || m.year === years) && !(ex.noDoc && isDoc(m)));
   if (hasSort) found.sort(sp.cmp);
   else found.sort((a, b) => rank(a, q) - rank(b, q) || b.year - a.year);
   // A search is shown in one list, so answer with a big window: every match for a normal query.
   return found.slice(skip, skip + 300);
 }
 
-async function catalog(id, ex) {
+// The switches, as the engine below understands them. Top rated needs a "newest"
+// Sort; excluding documentaries is moot when the genre is Documentary itself.
+function withSwitches(ex) {
+  const out = { ...ex };
+  if (ex.top_rated && NEWEST_SORTS.includes(ex.sort || '')) { out.sort = 'Top rated'; out.sort_by_year = 'Newest first'; }
+  if (ex.exclude_documentaries && ex.genre !== 'Documentary') out.noDoc = '1';
+  return out;
+}
+
+async function catalog(id, rawEx) {
+  const ex = withSwitches(rawEx);
   const skip = +ex.skip || 0;
   const sp = SORTS[ex.sort] || SORTS['Newest added'];
   const codes = LANGS[ex.language];
